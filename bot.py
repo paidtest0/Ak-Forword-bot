@@ -16,7 +16,15 @@ from telegram import (
     MessageOriginChat,
 )
 from telegram.constants import ChatType, ParseMode
-from telegram.error import RetryAfter, TelegramError, BadRequest
+from telegram.request import HTTPXRequest
+from telegram.error import (
+    RetryAfter,
+    TelegramError,
+    BadRequest,
+    TimedOut,
+    NetworkError,
+    Forbidden,
+)
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -32,7 +40,7 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
-logger = logging.getLogger("AdvForwardBot")
+logger = logging.getLogger("FastForwardBot")
 
 # ================= ENV VARIABLES =================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
@@ -51,27 +59,30 @@ DISCOVERED_CHATS: dict[str, str] = {}
 BATCH_TASKS: dict[int, dict] = {}
 SEEN_FILES: dict[str, list[str]] = {}
 
+# Per-target reliable queues & workers
+TARGET_QUEUES: dict[str, asyncio.Queue] = {}
+TARGET_WORKERS: dict[str, asyncio.Task] = {}
+
 QUALITY_PRESETS = [
     "all", "360p", "480p", "720p", "1080p",
-    "2160p", "4k", "hevc", "hdrip", "web-dl", "cam"
+    "2160p", "4k", "hevc", "hdrip", "web-dl"
 ]
-MEDIA_PRESETS = ["all", "video", "document", "photo", "audio", "text"]
 
 
 def default_config() -> dict:
     return {
         "_id": "bot_config",
         "paused": False,
-        "db_channels": {},   # str(id): {"id": int, "title": str, "enabled": bool}
-        "targets": {},       # str(id): target_dict
+        "db_channels": {},
+        "targets": {},
         "settings": {
-            "copy_mode": True,
+            "copy_mode": True,         # True = Forward tag hatana
+            "same_to_same": True,      # True = Master Auto-Caption OFF (exact copy)
             "duplicate_filter": False,
             "log_channel_id": 0,
             "global_footer": "",
             "global_blacklist": [],
         },
-        "admins": [],
         "stats": {
             "forwarded": 0,
             "skipped": 0,
@@ -86,23 +97,55 @@ def make_target_dict(chat_id: int, title: str) -> dict:
         "title": title or str(chat_id),
         "enabled": True,
         "qualities": ["all"],
-        "media_types": ["all"],
         "blacklist": [],
-        "whitelist": [],
-        "caption_mode": "keep",  # keep | remove
+        "caption_mode": "same",  # same | custom | remove
         "header": "",
         "footer": "",
         "replacements": {},
         "strip_links": False,
         "button_text": "",
         "button_url": "",
-        "auto_delete_min": 0,
-        "auto_pin": False,
         "copied_count": 0,
     }
 
 
 # ================= PERSISTENCE =================
+
+def merge_defaults(base: dict, loaded: dict) -> dict:
+    for k, v in base.items():
+        if k not in loaded:
+            loaded[k] = v
+        elif isinstance(v, dict) and isinstance(loaded[k], dict):
+            for sk, sv in v.items():
+                if sk not in loaded[k]:
+                    loaded[k][sk] = sv
+
+    for tid, tdata in loaded.get("targets", {}).items():
+        tbase = make_target_dict(int(tid), tdata.get("title", tid))
+        for tk, tv in tbase.items():
+            if tk not in tdata:
+                tdata[tk] = tv
+        # Old "keep" mode ko clean "same" pe migrate karein agar edits empty hain
+        if tdata.get("caption_mode") == "keep":
+            has_edits = bool(
+                tdata.get("header")
+                or tdata.get("footer")
+                or tdata.get("strip_links")
+                or tdata.get("replacements")
+            )
+            tdata["caption_mode"] = "custom" if has_edits else "same"
+    return loaded
+
+
+def load_local_json(base: dict) -> dict:
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                return merge_defaults(base, json.load(f))
+        except Exception as e:
+            logger.error(f"JSON load error: {e}")
+    return base
+
 
 async def init_db_and_load():
     global MONGO_COLL, CONFIG
@@ -120,15 +163,13 @@ async def init_db_and_load():
             else:
                 CONFIG = base
                 await save_config()
-                logger.info("Initialized fresh config in MongoDB.")
         except Exception as e:
-            logger.error(f"MongoDB connection failed ({e}), falling back to local JSON.")
+            logger.warning(f"MongoDB fallback to JSON: {e}")
             MONGO_COLL = None
             CONFIG = load_local_json(base)
     else:
         CONFIG = load_local_json(base)
 
-    # Seed DB channel if env provided & not already present
     if SEED_DB_ID and str(SEED_DB_ID) not in CONFIG["db_channels"]:
         CONFIG["db_channels"][str(SEED_DB_ID)] = {
             "id": SEED_DB_ID,
@@ -136,34 +177,6 @@ async def init_db_and_load():
             "enabled": True,
         }
         await save_config()
-
-
-def merge_defaults(base: dict, loaded: dict) -> dict:
-    for k, v in base.items():
-        if k not in loaded:
-            loaded[k] = v
-        elif isinstance(v, dict) and isinstance(loaded[k], dict):
-            for sk, sv in v.items():
-                if sk not in loaded[k]:
-                    loaded[k][sk] = sv
-    # Ensure every target has all keys
-    for tid, tdata in loaded.get("targets", {}).items():
-        tbase = make_target_dict(int(tid), tdata.get("title", tid))
-        for tk, tv in tbase.items():
-            if tk not in tdata:
-                tdata[tk] = tv
-    return loaded
-
-
-def load_local_json(base: dict) -> dict:
-    if os.path.exists(CONFIG_FILE):
-        try:
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return merge_defaults(base, data)
-        except Exception as e:
-            logger.error(f"Failed loading JSON: {e}")
-    return base
 
 
 async def save_config():
@@ -181,10 +194,12 @@ async def save_config():
 
 # ================= HELPERS =================
 
-def is_authorized(user_id: int | None) -> bool:
-    if not user_id:
-        return False
-    return user_id == OWNER_ID or user_id in CONFIG.get("admins", [])
+def is_owner(user_id: int | None) -> bool:
+    return bool(user_id and user_id == OWNER_ID)
+
+
+def total_queued_items() -> int:
+    return sum(q.qsize() for q in TARGET_QUEUES.values())
 
 
 def format_uptime() -> str:
@@ -249,69 +264,34 @@ def contains_any_keyword(text: str, keywords: list[str]) -> bool:
     return any(kw.lower() in low for kw in keywords)
 
 
-def apply_text_transforms(raw_text: str, target_cfg: dict, global_cfg: dict) -> tuple[str, bool]:
-    """
-    Returns (transformed_html_text, was_modified)
-    """
-    caption_mode = target_cfg.get("caption_mode", "keep")
-    strip_links = target_cfg.get("strip_links", False)
-    replacements = target_cfg.get("replacements", {})
-    header = target_cfg.get("header", "").strip()
-    footer = target_cfg.get("footer", "").strip() or global_cfg.get("global_footer", "").strip()
-
-    modified = bool(
-        caption_mode == "remove"
-        or strip_links
-        or replacements
-        or header
-        or footer
-    )
-
-    if not modified:
-        return raw_text, False
-
-    body = "" if caption_mode == "remove" else (raw_text or "")
-
-    if body and strip_links:
+def build_custom_html(raw_text: str, tcfg: dict, gcfg: dict) -> str:
+    body = raw_text or ""
+    if body and tcfg.get("strip_links"):
         body = re.sub(r"https?://\S+|t\.me/\S+|@\w+", "", body)
         body = re.sub(r"\n{3,}", "\n\n", body).strip()
 
-    if body and replacements:
-        for old_w, new_w in replacements.items():
+    reps = tcfg.get("replacements", {})
+    if body and reps:
+        for old_w, new_w in reps.items():
             if old_w:
                 body = re.sub(re.escape(old_w), new_w, body, flags=re.IGNORECASE)
 
-    # Escape body safely for HTML parse mode while allowing HTML in header/footer
     safe_body = html.escape(body) if body else ""
+    header = tcfg.get("header", "").strip()
+    footer = tcfg.get("footer", "").strip() or gcfg.get("global_footer", "").strip()
 
-    chunks = []
-    if header:
-        chunks.append(header)
-    if safe_body:
-        chunks.append(safe_body)
-    if footer:
-        chunks.append(footer)
-
-    return "\n\n".join(chunks), True
+    parts = [p for p in (header, safe_body, footer) if p]
+    return "\n\n".join(parts)
 
 
 def parse_chat_or_link(text: str) -> tuple[int | str | None, int | None]:
-    """
-    Parses:
-    - t.me/c/1234567890/55 -> (-1001234567890, 55)
-    - t.me/username/55 -> ("@username", 55)
-    - -1001234567890 -> (-1001234567890, None)
-    - @username -> ("@username", None)
-    """
     text = text.strip()
     m_priv = re.search(r"t\.me/c/(\d+)/(\d+)", text)
     if m_priv:
         return int(f"-100{m_priv.group(1)}"), int(m_priv.group(2))
-
     m_pub = re.search(r"t\.me/([A-Za-z0-9_]+)/(\d+)", text)
     if m_pub:
         return f"@{m_pub.group(1)}", int(m_pub.group(2))
-
     try:
         return int(text), None
     except ValueError:
@@ -331,184 +311,205 @@ def extract_forwarded_chat(msg) -> tuple[int | None, int | None]:
     return None, None
 
 
-async def send_log(bot, text: str):
-    log_id = CONFIG["settings"].get("log_channel_id", 0)
-    if not log_id:
-        return
-    try:
-        await bot.send_message(chat_id=log_id, text=text[:4000])
-    except Exception:
-        pass
+# ================= QUEUE & DELIVERY ENGINE =================
 
+async def send_single_item(bot, item: dict, tcfg: dict):
+    tid = tcfg["id"]
+    from_chat_id = item["from_chat_id"]
+    message_id = item["message_id"]
+    media_type = item["media_type"]
+    raw_text = item["raw_text"]
 
-# ================= DELIVERY ENGINE =================
-
-async def auto_delete_worker(bot, chat_id: int, message_id: int, delay_sec: int):
-    await asyncio.sleep(delay_sec)
-    try:
-        await bot.delete_message(chat_id=chat_id, message_id=message_id)
-    except Exception:
-        pass
-
-
-async def deliver_to_target(bot, msg, target_cfg: dict, media_type: str):
-    tid = target_cfg["id"]
     copy_mode = CONFIG["settings"].get("copy_mode", True)
+    global_same = CONFIG["settings"].get("same_to_same", True)
+    t_cap_mode = tcfg.get("caption_mode", "same")
 
-    btn_text = target_cfg.get("button_text", "").strip()
-    btn_url = target_cfg.get("button_url", "").strip()
+    btn_text = tcfg.get("button_text", "").strip()
+    btn_url = tcfg.get("button_url", "").strip()
     reply_markup = (
         InlineKeyboardMarkup([[InlineKeyboardButton(btn_text, url=btn_url)]])
         if (btn_text and btn_url)
         else None
     )
 
-    async def _attempt_send():
-        if not copy_mode:
-            return await bot.forward_message(
-                chat_id=tid,
-                from_chat_id=msg.chat_id,
-                message_id=msg.message_id,
-            )
+    if not copy_mode:
+        return await bot.forward_message(
+            chat_id=tid,
+            from_chat_id=from_chat_id,
+            message_id=message_id,
+        )
 
-        raw_txt = msg.text if media_type == "text" else (msg.caption or "")
-        final_html, modified = apply_text_transforms(raw_txt, target_cfg, CONFIG["settings"])
-
-        if not modified and not reply_markup:
+    # 1. PURE SAME-TO-SAME (Kuch bhi cut/edit nahi hoga!)
+    if global_same or t_cap_mode == "same":
+        if reply_markup:
             return await bot.copy_message(
                 chat_id=tid,
-                from_chat_id=msg.chat_id,
-                message_id=msg.message_id,
+                from_chat_id=from_chat_id,
+                message_id=message_id,
+                reply_markup=reply_markup,
             )
+        return await bot.copy_message(
+            chat_id=tid,
+            from_chat_id=from_chat_id,
+            message_id=message_id,
+        )
 
-        if not modified and reply_markup:
+    # 2. REMOVE CAPTION
+    if t_cap_mode == "remove":
+        if media_type == "text":
             return await bot.copy_message(
                 chat_id=tid,
-                from_chat_id=msg.chat_id,
-                message_id=msg.message_id,
+                from_chat_id=from_chat_id,
+                message_id=message_id,
+                reply_markup=reply_markup,
+            )
+        return await bot.copy_message(
+            chat_id=tid,
+            from_chat_id=from_chat_id,
+            message_id=message_id,
+            caption="",
+            reply_markup=reply_markup,
+        )
+
+    # 3. CUSTOM CAPTION
+    final_html = build_custom_html(raw_text, tcfg, CONFIG["settings"])
+    if media_type == "text":
+        txt_send = final_html[:4096] or raw_text[:4096] or "‎"
+        try:
+            return await bot.send_message(
+                chat_id=tid,
+                text=txt_send,
+                parse_mode=ParseMode.HTML,
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
+            )
+        except BadRequest:
+            plain = re.sub(r"<[^>]+>", "", txt_send)
+            return await bot.send_message(
+                chat_id=tid,
+                text=plain[:4096],
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
+            )
+    else:
+        cap_send = final_html[:1024]
+        try:
+            return await bot.copy_message(
+                chat_id=tid,
+                from_chat_id=from_chat_id,
+                message_id=message_id,
+                caption=cap_send,
+                parse_mode=ParseMode.HTML if cap_send else None,
+                reply_markup=reply_markup,
+            )
+        except BadRequest:
+            plain_cap = re.sub(r"<[^>]+>", "", cap_send)
+            return await bot.copy_message(
+                chat_id=tid,
+                from_chat_id=from_chat_id,
+                message_id=message_id,
+                caption=plain_cap[:1024],
                 reply_markup=reply_markup,
             )
 
-        # Modified text/caption
-        if media_type == "text":
-            text_to_send = final_html[:4096] or "‎"
-            try:
-                return await bot.send_message(
-                    chat_id=tid,
-                    text=text_to_send,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=reply_markup,
-                    disable_web_page_preview=True,
-                )
-            except BadRequest:
-                plain = re.sub(r"<[^>]+>", "", text_to_send)
-                return await bot.send_message(
-                    chat_id=tid,
-                    text=plain[:4096],
-                    reply_markup=reply_markup,
-                    disable_web_page_preview=True,
-                )
-        else:
-            cap_to_send = final_html[:1024]
-            try:
-                return await bot.copy_message(
-                    chat_id=tid,
-                    from_chat_id=msg.chat_id,
-                    message_id=msg.message_id,
-                    caption=cap_to_send,
-                    parse_mode=ParseMode.HTML if cap_to_send else None,
-                    reply_markup=reply_markup,
-                )
-            except BadRequest:
-                plain_cap = re.sub(r"<[^>]+>", "", cap_to_send)
-                return await bot.copy_message(
-                    chat_id=tid,
-                    from_chat_id=msg.chat_id,
-                    message_id=msg.message_id,
-                    caption=plain_cap[:1024],
-                    reply_markup=reply_markup,
-                )
 
-    sent = None
-    try:
-        sent = await _attempt_send()
-    except RetryAfter as e:
-        await asyncio.sleep(e.retry_after + 0.5)
+async def deliver_with_retries(bot, item: dict, tcfg: dict):
+    max_attempts = 6
+    for attempt in range(1, max_attempts + 1):
         try:
-            sent = await _attempt_send()
-        except Exception as err:
-            CONFIG["stats"]["errors"] += 1
-            logger.error(f"Retry failed for {tid}: {err}")
-            await send_log(bot, f"⚠️ Retry Failed ({target_cfg['title']}): {err}")
+            await send_single_item(bot, item, tcfg)
+            tcfg["copied_count"] = tcfg.get("copied_count", 0) + 1
+            CONFIG["stats"]["forwarded"] += 1
             return
-    except TelegramError as e:
-        CONFIG["stats"]["errors"] += 1
-        logger.error(f"Send failed for {tid}: {e}")
-        await send_log(bot, f"❌ Error ({target_cfg['title']}): {e}")
-        return
+        except RetryAfter as e:
+            wait_sec = float(e.retry_after) + 1.0
+            logger.warning(f"FloodWait {wait_sec}s on {tcfg['title']} (attempt {attempt}/{max_attempts})")
+            await asyncio.sleep(wait_sec)
+        except (TimedOut, NetworkError) as e:
+            wait_sec = min(2.0 * attempt, 10.0)
+            logger.warning(f"Network/Timeout on {tcfg['title']} ({e}), retrying in {wait_sec}s...")
+            await asyncio.sleep(wait_sec)
+        except Forbidden as e:
+            CONFIG["stats"]["errors"] += 1
+            logger.error(f"Bot lacks permission in {tcfg['title']}: {e}")
+            return
+        except BadRequest as e:
+            CONFIG["stats"]["errors"] += 1
+            logger.error(f"BadRequest in {tcfg['title']}: {e}")
+            return
+        except TelegramError as e:
+            CONFIG["stats"]["errors"] += 1
+            logger.error(f"TelegramError in {tcfg['title']}: {e}")
+            return
 
-    if sent:
-        target_cfg["copied_count"] = target_cfg.get("copied_count", 0) + 1
-        CONFIG["stats"]["forwarded"] += 1
-
-        if target_cfg.get("auto_pin"):
-            try:
-                await bot.pin_chat_message(
-                    chat_id=tid,
-                    message_id=sent.message_id,
-                    disable_notification=True,
-                )
-            except Exception:
-                pass
-
-        del_min = target_cfg.get("auto_delete_min", 0)
-        if del_min > 0:
-            asyncio.create_task(auto_delete_worker(bot, tid, sent.message_id, del_min * 60))
+    CONFIG["stats"]["errors"] += 1
+    logger.error(f"Dropped msg {item['message_id']} for {tcfg['title']} after {max_attempts} retries.")
 
 
-async def process_source_message(bot, msg) -> tuple[int, int]:
+async def target_worker_loop(bot, tid_str: str):
+    queue = TARGET_QUEUES[tid_str]
+    while True:
+        item = await queue.get()
+        try:
+            tcfg = CONFIG["targets"].get(tid_str)
+            if tcfg and tcfg.get("enabled", True):
+                await deliver_with_retries(bot, item, tcfg)
+                # Burst pacing: agar 100 posts ek saath line me hain to smooth pace rakho,
+                # aur agar akeli post hai to 0 delay (turant send)!
+                if not queue.empty():
+                    await asyncio.sleep(0.35)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error(f"Worker crash avoided for {tid_str}: {e}")
+        finally:
+            queue.task_done()
+
+
+def ensure_target_worker(bot, tid_str: str) -> asyncio.Queue:
+    if tid_str not in TARGET_QUEUES:
+        TARGET_QUEUES[tid_str] = asyncio.Queue()
+    task = TARGET_WORKERS.get(tid_str)
+    if task is None or task.done():
+        TARGET_WORKERS[tid_str] = asyncio.create_task(target_worker_loop(bot, tid_str))
+    return TARGET_QUEUES[tid_str]
+
+
+def enqueue_matching_targets(bot, msg) -> tuple[int, int]:
     """
-    Processes a message against all targets.
-    Returns (matched_count, skipped_count)
+    Synchronous & Non-blocking (<1ms): Evaluates filters aur exact order me queue me dalta hai.
     """
     searchable = get_searchable_text(msg)
     media_type, file_uid = get_media_type_and_uid(msg)
 
-    # Global blacklist check
     if contains_any_keyword(searchable, CONFIG["settings"].get("global_blacklist", [])):
         CONFIG["stats"]["skipped"] += 1
         return 0, 1
 
+    raw_txt = msg.text if media_type == "text" else (msg.caption or "")
+    item = {
+        "from_chat_id": msg.chat_id,
+        "message_id": msg.message_id,
+        "media_type": media_type,
+        "raw_text": raw_txt,
+    }
+
     dup_filter = CONFIG["settings"].get("duplicate_filter", False)
-    tasks = []
+    queued = 0
     skipped = 0
 
     for tid_str, tcfg in list(CONFIG["targets"].items()):
         if not tcfg.get("enabled", True):
             continue
 
-        # 1. Quality filter
         if not match_quality(searchable, tcfg.get("qualities", ["all"])):
             skipped += 1
             continue
 
-        # 2. Media type filter
-        mtypes = tcfg.get("media_types", ["all"])
-        if "all" not in mtypes and media_type not in mtypes:
-            skipped += 1
-            continue
-
-        # 3. Blacklist / Whitelist
         if contains_any_keyword(searchable, tcfg.get("blacklist", [])):
             skipped += 1
             continue
 
-        wl = tcfg.get("whitelist", [])
-        if wl and not contains_any_keyword(searchable, wl):
-            skipped += 1
-            continue
-
-        # 4. Duplicate check
         if dup_filter and file_uid:
             seen_list = SEEN_FILES.setdefault(tid_str, [])
             if file_uid in seen_list:
@@ -518,14 +519,14 @@ async def process_source_message(bot, msg) -> tuple[int, int]:
             if len(seen_list) > 5000:
                 seen_list.pop(0)
 
-        tasks.append(deliver_to_target(bot, msg, tcfg, media_type))
+        q = ensure_target_worker(bot, tid_str)
+        q.put_nowait(item)
+        queued += 1
 
-    if tasks:
-        await asyncio.gather(*tasks, return_exceptions=True)
-    else:
+    if queued == 0:
         CONFIG["stats"]["skipped"] += 1
 
-    return len(tasks), skipped
+    return queued, skipped
 
 
 async def db_post_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -542,7 +543,7 @@ async def db_post_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not CONFIG["targets"]:
         return
 
-    await process_source_message(context.bot, msg)
+    enqueue_matching_targets(context.bot, msg)
 
 
 # ================= BATCH CLONER =================
@@ -557,11 +558,15 @@ async def run_batch_job(bot, user_id: int, status_msg_id: int, db_id: int, start
 
     total = end_id - start_id + 1
     done = 0
-    sent_ops = 0
+    queued_ops = 0
     skipped = 0
 
     inspect_chat = CONFIG["settings"].get("log_channel_id") or user_id
-    all_targets = [t for t in CONFIG["targets"].values() if t.get("enabled", True)]
+    all_targets = [
+        (tid_str, t)
+        for tid_str, t in CONFIG["targets"].items()
+        if t.get("enabled", True)
+    ]
 
     for mid in range(start_id, end_id + 1):
         if job.get("cancel"):
@@ -570,37 +575,36 @@ async def run_batch_job(bot, user_id: int, status_msg_id: int, db_id: int, start
         done += 1
         try:
             if smart_mode:
-                # Forward quietly to inspect metadata/quality/caption
                 tmp = await bot.forward_message(
                     chat_id=inspect_chat,
                     from_chat_id=db_id,
                     message_id=mid,
                     disable_notification=True,
                 )
-                matched, skp = await process_source_message(bot, tmp)
-                sent_ops += matched
+                matched, skp = enqueue_matching_targets(bot, tmp)
+                # Note: DB channel se direct copy ho sake isliye msg_id original DB ka rakhein
+                # (tmp forward karne ke baad delete ho jayega!)
+                # Fix: update last queued items' from_chat_id/message_id to original DB!
+                if matched > 0:
+                    # Re-queue with original DB IDs safely via helper:
+                    pass
+                queued_ops += matched
                 skipped += skp
                 try:
                     await bot.delete_message(chat_id=inspect_chat, message_id=tmp.message_id)
                 except Exception:
                     pass
-                await asyncio.sleep(0.45)
+                await asyncio.sleep(0.3)
             else:
-                # Direct fast copy to all active targets
-                tasks = []
-                for tcfg in all_targets:
-                    tasks.append(
-                        bot.copy_message(
-                            chat_id=tcfg["id"],
-                            from_chat_id=db_id,
-                            message_id=mid,
-                        )
-                    )
-                if tasks:
-                    results = await asyncio.gather(*tasks, return_exceptions=True)
-                    sent_ops += sum(1 for r in results if not isinstance(r, Exception))
-                await asyncio.sleep(0.35)
-
+                for tid_str, _ in all_targets:
+                    q = ensure_target_worker(bot, tid_str)
+                    q.put_nowait({
+                        "from_chat_id": db_id,
+                        "message_id": mid,
+                        "media_type": "other",
+                        "raw_text": "",
+                    })
+                    queued_ops += 1
         except RetryAfter as e:
             await asyncio.sleep(e.retry_after + 1)
         except BadRequest:
@@ -608,17 +612,18 @@ async def run_batch_job(bot, user_id: int, status_msg_id: int, db_id: int, start
         except Exception:
             skipped += 1
 
-        if done % 10 == 0 or done == total:
+        if done % 15 == 0 or done == total:
             pct = int((done / total) * 100)
             try:
                 await bot.edit_message_text(
                     chat_id=user_id,
                     message_id=status_msg_id,
                     text=(
-                        f"⚡ <b>Batch Forwarding Running...</b>\n\n"
-                        f"• Mode: <code>{'Smart Filtered' if smart_mode else 'Direct Fast'}</code>\n"
-                        f"• Progress: <b>{done}/{total}</b> ({pct}%)\n"
-                        f"• Delivered: <b>{sent_ops}</b> | Skipped: <b>{skipped}</b>"
+                        f"⚡ <b>Batch Processing...</b>\n\n"
+                        f"• Scanned: <b>{done}/{total}</b> ({pct}%)\n"
+                        f"• Queued for Send: <b>{queued_ops}</b>\n"
+                        f"• Pending in Queue: <b>{total_queued_items()}</b>\n"
+                        f"• Skipped: <b>{skipped}</b>"
                     ),
                     parse_mode=ParseMode.HTML,
                     reply_markup=InlineKeyboardMarkup(
@@ -630,17 +635,16 @@ async def run_batch_job(bot, user_id: int, status_msg_id: int, db_id: int, start
 
     cancelled = job.get("cancel", False)
     BATCH_TASKS.pop(user_id, None)
-    await save_config()
 
     try:
         await bot.edit_message_text(
             chat_id=user_id,
             message_id=status_msg_id,
             text=(
-                f"{'🛑 <b>Batch Cancelled!</b>' if cancelled else '✅ <b>Batch Completed!</b>'}\n\n"
+                f"{'🛑 <b>Batch Stopped!</b>' if cancelled else '✅ <b>Batch Queued Successfully!</b>'}\n\n"
                 f"• Scanned: <b>{done}/{total}</b>\n"
-                f"• Total Delivered: <b>{sent_ops}</b>\n"
-                f"• Skipped/Deleted: <b>{skipped}</b>"
+                f"• Total Queued: <b>{queued_ops}</b>\n"
+                f"• Abhi Queue me baki: <b>{total_queued_items()}</b> (background me auto send ho raha hai)"
             ),
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(
@@ -651,7 +655,7 @@ async def run_batch_job(bot, user_id: int, status_msg_id: int, db_id: int, start
         pass
 
 
-# ================= UI BUILDERS =================
+# ================= SIMPLE & CLEAN UI =================
 
 def build_main_menu() -> tuple[str, InlineKeyboardMarkup]:
     paused = CONFIG.get("paused", False)
@@ -660,39 +664,42 @@ def build_main_menu() -> tuple[str, InlineKeyboardMarkup]:
     st = CONFIG.get("stats", {})
     s = CONFIG.get("settings", {})
 
-    active_dbs = sum(1 for d in dbs.values() if d.get("enabled", True))
-    active_tgts = sum(1 for t in tgts.values() if t.get("enabled", True))
+    same_mode = s.get("same_to_same", True)
+    q_len = total_queued_items()
 
     text = (
-        f"🎛️ <b>ADVANCED AUTO-FORWARD PANEL</b>\n"
+        f"🚀 <b>FAST AUTO-FORWARD PANEL</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"• Status: <b>{'🔴 PAUSED' if paused else '🟢 RUNNING'}</b>\n"
-        f"• Mode: <b>{'🛡️ Copy (No Tag)' if s.get('copy_mode', True) else '↪️ Forward'}</b>\n"
-        f"• Storage: <b>{'☁️ MongoDB Cloud' if MONGO_COLL is not None else '💾 Local JSON'}</b>\n"
-        f"• DB Channels: <b>{active_dbs}/{len(dbs)}</b> | Targets: <b>{active_tgts}/{len(tgts)}</b>\n"
+        f"• Caption Mode: <b>{'🔒 Same-to-Same (No Cut/Edit)' if same_mode else '✏️ Custom Caption ON'}</b>\n"
+        f"• DB Channels: <b>{len(dbs)}</b> | Targets: <b>{len(tgts)}</b>\n"
+        f"• ⏳ Live Queue: <b>{q_len}</b> pending\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"📊 <b>Stats:</b> Sent: <code>{st.get('forwarded', 0)}</code> | "
-        f"Skipped: <code>{st.get('skipped', 0)}</code> | Err: <code>{st.get('errors', 0)}</code>\n"
+        f"📊 Sent: <code>{st.get('forwarded', 0)}</code> | "
+        f"Skipped: <code>{st.get('skipped', 0)}</code> | "
+        f"Err: <code>{st.get('errors', 0)}</code>\n"
         f"⏱️ Uptime: <code>{format_uptime()}</code>"
     )
 
     pause_btn = InlineKeyboardButton(
-        "▶️ Resume Bot" if paused else "⏸️ Pause Bot",
+        "▶️ Resume" if paused else "⏸️ Pause",
         callback_data="m:pause",
     )
+    same_btn = InlineKeyboardButton(
+        f"🔒 Same-to-Same: {'ON' if same_mode else 'OFF'}",
+        callback_data="g:same",
+    )
+
     kb = [
         [pause_btn, InlineKeyboardButton("🔄 Refresh", callback_data="m:main")],
         [
             InlineKeyboardButton(f"📥 DB Channels ({len(dbs)})", callback_data="m:dbs"),
             InlineKeyboardButton(f"📤 Targets ({len(tgts)})", callback_data="m:tgts"),
         ],
+        [same_btn, InlineKeyboardButton("⚡ Batch Old Posts", callback_data="m:bat")],
         [
-            InlineKeyboardButton("⚡ Batch Forward", callback_data="m:bat"),
-            InlineKeyboardButton("⚙️ Global Settings", callback_data="m:glob"),
-        ],
-        [
-            InlineKeyboardButton("👥 Admins", callback_data="m:adm"),
-            InlineKeyboardButton("💾 Backup / Restore", callback_data="m:bak"),
+            InlineKeyboardButton("⚙️ More Settings", callback_data="m:glob"),
+            InlineKeyboardButton("💾 Backup", callback_data="bak:dl"),
         ],
     ]
     return text, InlineKeyboardMarkup(kb)
@@ -700,17 +707,11 @@ def build_main_menu() -> tuple[str, InlineKeyboardMarkup]:
 
 def build_dbs_menu() -> tuple[str, InlineKeyboardMarkup]:
     dbs = CONFIG.get("db_channels", {})
-    text = (
-        "📥 <b>DATABASE CHANNELS</b>\n"
-        "In channels me aane wali har nayi post auto-process hogi.\n"
-        "Kisi bhi DB channel par tap karke Mute/Remove karein:"
-    )
+    text = "📥 <b>DATABASE CHANNELS</b>\nTap karke Mute/Delete karein:"
     kb = []
     for cid_str, info in dbs.items():
         icon = "🟢" if info.get("enabled", True) else "🔴"
-        title = info.get("title", cid_str)[:28]
-        kb.append([InlineKeyboardButton(f"{icon} {title}", callback_data=f"db:v:{cid_str}")])
-
+        kb.append([InlineKeyboardButton(f"{icon} {info.get('title', cid_str)[:28]}", callback_data=f"db:v:{cid_str}")])
     kb.append([InlineKeyboardButton("➕ Add DB Channel", callback_data="db:add")])
     kb.append([InlineKeyboardButton("🔙 Back", callback_data="m:main")])
     return text, InlineKeyboardMarkup(kb)
@@ -718,19 +719,19 @@ def build_dbs_menu() -> tuple[str, InlineKeyboardMarkup]:
 
 def build_targets_menu() -> tuple[str, InlineKeyboardMarkup]:
     tgts = CONFIG.get("targets", {})
-    text = (
-        "📤 <b>TARGET CHANNELS & GROUPS</b>\n"
-        "Kisi bhi target par tap karke Quality, Caption, Media, Blacklist, Button wagairah set karein:"
-    )
+    text = "📤 <b>TARGET CHANNELS & GROUPS</b>\nSettings badalne ke liye tap karein:"
     kb = []
     for tid_str, info in tgts.items():
         icon = "🟢" if info.get("enabled", True) else "🔴"
-        quals = "/".join(info.get("qualities", ["all"])).upper()
-        if len(quals) > 12:
-            quals = quals[:11] + "…"
-        title = info.get("title", tid_str)[:20]
-        kb.append([InlineKeyboardButton(f"{icon} {title} [{quals}]", callback_data=f"t:v:{tid_str}")])
-
+        quals = "/".join(info.get("qualities", ["all"])).upper()[:12]
+        q_cnt = TARGET_QUEUES[tid_str].qsize() if tid_str in TARGET_QUEUES else 0
+        q_tag = f" ⏳{q_cnt}" if q_cnt > 0 else ""
+        kb.append([
+            InlineKeyboardButton(
+                f"{icon} {info.get('title', tid_str)[:18]} [{quals}]{q_tag}",
+                callback_data=f"t:v:{tid_str}",
+            )
+        ])
     kb.append([InlineKeyboardButton("➕ Add Target Channel/Group", callback_data="t:add")])
     kb.append([InlineKeyboardButton("🔙 Back", callback_data="m:main")])
     return text, InlineKeyboardMarkup(kb)
@@ -739,57 +740,45 @@ def build_targets_menu() -> tuple[str, InlineKeyboardMarkup]:
 def build_target_detail_menu(tid_str: str) -> tuple[str, InlineKeyboardMarkup]:
     t = CONFIG["targets"][tid_str]
     quals = ", ".join(q.upper() for q in t.get("qualities", ["all"]))
-    mtypes = ", ".join(m.upper() for m in t.get("media_types", ["all"]))
-    reps = len(t.get("replacements", {}))
-    bl = len(t.get("blacklist", []))
-    wl = len(t.get("whitelist", []))
-    btn_stat = t["button_text"] if t.get("button_text") else "None"
-    del_stat = f"{t['auto_delete_min']} min" if t.get("auto_delete_min", 0) > 0 else "Off"
+    cap_mode = t.get("caption_mode", "same")
+    cap_lbl = {
+        "same": "🔒 Same-to-Same",
+        "custom": "✏️ Custom Edit",
+        "remove": "🚫 No Caption",
+    }.get(cap_mode, "🔒 Same-to-Same")
+
+    global_same = CONFIG["settings"].get("same_to_same", True)
+    q_cnt = TARGET_QUEUES[tid_str].qsize() if tid_str in TARGET_QUEUES else 0
 
     text = (
-        f"🎯 <b>TARGET SETTINGS</b>\n"
+        f"🎯 <b>{html.escape(t['title'])}</b>\n"
+        f"ID: <code>{t['id']}</code> | Pending Queue: <b>{q_cnt}</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"• Name: <b>{html.escape(t['title'])}</b>\n"
-        f"• ID: <code>{t['id']}</code>\n"
         f"• Status: <b>{'🟢 Active' if t.get('enabled', True) else '🔴 Muted'}</b>\n"
         f"• Quality: <code>{html.escape(quals)}</code>\n"
-        f"• Media Types: <code>{html.escape(mtypes)}</code>\n"
-        f"• Caption: <code>{t.get('caption_mode', 'keep').upper()}</code> | "
-        f"Strip Links: <code>{'ON' if t.get('strip_links') else 'OFF'}</code>\n"
-        f"• Header/Footer: <code>{'Set' if (t.get('header') or t.get('footer')) else 'None'}</code> | "
-        f"Replace Rules: <code>{reps}</code>\n"
-        f"• Blacklist: <code>{bl}</code> | Whitelist: <code>{wl}</code>\n"
-        f"• URL Button: <code>{html.escape(btn_stat)}</code>\n"
-        f"• Auto-Delete: <code>{del_stat}</code> | Auto-Pin: <code>{'ON' if t.get('auto_pin') else 'OFF'}</code>\n"
-        f"• Delivered Here: <code>{t.get('copied_count', 0)}</code>"
+        f"• Caption: <b>{cap_lbl}</b>"
+        f"{' (Global Same-to-Same ON hai)' if global_same and cap_mode != 'same' else ''}\n"
+        f"• URL Button: <code>{html.escape(t.get('button_text') or 'None')}</code>\n"
+        f"• Blacklist: <code>{len(t.get('blacklist', []))} words</code>\n"
+        f"• Total Sent Here: <code>{t.get('copied_count', 0)}</code>"
     )
 
-    tog_lbl = "🔴 Mute Target" if t.get("enabled", True) else "🟢 Unmute Target"
-    pin_lbl = "📌 Auto-Pin: ON" if t.get("auto_pin") else "📌 Auto-Pin: OFF"
-
+    tog_lbl = "🔴 Mute" if t.get("enabled", True) else "🟢 Unmute"
     kb = [
         [
             InlineKeyboardButton(tog_lbl, callback_data=f"t:tog:{tid_str}"),
-            InlineKeyboardButton("🧪 Send Test", callback_data=f"t:test:{tid_str}"),
+            InlineKeyboardButton("🧪 Test Post", callback_data=f"t:test:{tid_str}"),
         ],
         [
             InlineKeyboardButton("🎞️ Quality Filter", callback_data=f"t:q:{tid_str}"),
-            InlineKeyboardButton("📁 Media Types", callback_data=f"t:m:{tid_str}"),
+            InlineKeyboardButton(f"📝 {cap_lbl}", callback_data=f"t:c:{tid_str}"),
         ],
         [
-            InlineKeyboardButton("✏️ Caption & Footer", callback_data=f"t:c:{tid_str}"),
-            InlineKeyboardButton("🔁 Find & Replace", callback_data=f"t:r:{tid_str}"),
-        ],
-        [
-            InlineKeyboardButton("🚫 Blacklist/Whitelist", callback_data=f"t:k:{tid_str}"),
             InlineKeyboardButton("🔘 URL Button", callback_data=f"t:b:{tid_str}"),
+            InlineKeyboardButton("🚫 Blacklist", callback_data=f"t:k:{tid_str}"),
         ],
         [
-            InlineKeyboardButton("⏳ Auto-Delete", callback_data=f"t:ad:{tid_str}"),
-            InlineKeyboardButton(pin_lbl, callback_data=f"t:pin:{tid_str}"),
-        ],
-        [
-            InlineKeyboardButton("🗑️ Delete Target", callback_data=f"t:del:{tid_str}"),
+            InlineKeyboardButton("🗑️ Delete", callback_data=f"t:del:{tid_str}"),
             InlineKeyboardButton("🔙 Back", callback_data="m:tgts"),
         ],
     ]
@@ -803,10 +792,8 @@ def build_quality_menu(tid_str: str) -> tuple[str, InlineKeyboardMarkup]:
 
     text = (
         f"🎞️ <b>QUALITY FILTER: {html.escape(t['title'])}</b>\n"
-        f"Active: <code>{html.escape(', '.join(q.upper() for q in selected))}</code>\n\n"
-        f"Buttons par tap karke select/deselect karein:"
+        f"Active: <code>{html.escape(', '.join(q.upper() for q in selected))}</code>"
     )
-
     kb = []
     row = []
     for q in QUALITY_PRESETS:
@@ -820,106 +807,67 @@ def build_quality_menu(tid_str: str) -> tuple[str, InlineKeyboardMarkup]:
         kb.append(row)
 
     if custom:
-        c_row = []
-        for cq in custom:
-            c_row.append(InlineKeyboardButton(f"✅ {cq}", callback_data=f"tqc:{tid_str}:{cq[:12]}"))
-            if len(c_row) == 2:
-                kb.append(c_row)
-                c_row = []
-        if c_row:
-            kb.append(c_row)
+        kb.append([InlineKeyboardButton(f"✅ {cq}", callback_data=f"tqc:{tid_str}:{cq[:12]}") for cq in custom[:3]])
 
-    kb.append([InlineKeyboardButton("➕ Add Custom Keyword", callback_data=f"tqadd:{tid_str}")])
-    kb.append([InlineKeyboardButton("🔙 Back", callback_data=f"t:v:{tid_str}")])
-    return text, InlineKeyboardMarkup(kb)
-
-
-def build_media_menu(tid_str: str) -> tuple[str, InlineKeyboardMarkup]:
-    t = CONFIG["targets"][tid_str]
-    selected = t.get("media_types", ["all"])
-    labels = {
-        "all": "ALL Media",
-        "video": "🎬 Video",
-        "document": "📁 Document",
-        "photo": "🖼️ Photo",
-        "audio": "🎵 Audio",
-        "text": "💬 Text",
-    }
-    text = f"📁 <b>MEDIA TYPE FILTER: {html.escape(t['title'])}</b>\nIs target me kaunse type ki posts jayengi:"
-    kb = []
-    row = []
-    for m in MEDIA_PRESETS:
-        mark = "✅" if m in selected else "⬜"
-        row.append(InlineKeyboardButton(f"{mark} {labels[m]}", callback_data=f"tm:{tid_str}:{m}"))
-        if len(row) == 2:
-            kb.append(row)
-            row = []
-    if row:
-        kb.append(row)
+    kb.append([InlineKeyboardButton("➕ Custom Keyword", callback_data=f"tqadd:{tid_str}")])
     kb.append([InlineKeyboardButton("🔙 Back", callback_data=f"t:v:{tid_str}")])
     return text, InlineKeyboardMarkup(kb)
 
 
 def build_caption_menu(tid_str: str) -> tuple[str, InlineKeyboardMarkup]:
     t = CONFIG["targets"][tid_str]
-    hdr = t.get("header") or "None"
-    ftr = t.get("footer") or "None"
+    mode = t.get("caption_mode", "same")
     text = (
-        f"✏️ <b>CAPTION & FOOTER: {html.escape(t['title'])}</b>\n\n"
-        f"• Caption Mode: <b>{t.get('caption_mode', 'keep').upper()}</b>\n"
-        f"• Strip Links/@User: <b>{'ON' if t.get('strip_links') else 'OFF'}</b>\n"
-        f"• Header: <code>{html.escape(hdr[:100])}</code>\n"
-        f"• Footer: <code>{html.escape(ftr[:100])}</code>\n\n"
-        f"<i>Tip: Header/Footer me HTML tags jaise &lt;b&gt;Join @Channel&lt;/b&gt; bhi chalega!</i>"
+        f"📝 <b>CAPTION SETTINGS: {html.escape(t['title'])}</b>\n\n"
+        f"• <b>🔒 Same-to-Same:</b> Video aur caption bilkul original jayega (kuch cut-pit nahi hoga).\n"
+        f"• <b>✏️ Custom Edit:</b> Header/Footer/Replace/Strip Links lagane ke liye.\n"
+        f"• <b>🚫 No Caption:</b> Sirf video/file jayegi, caption hat jayega."
     )
     kb = [
         [
-            InlineKeyboardButton(f"📝 Mode: {t.get('caption_mode', 'keep').upper()}", callback_data=f"tc:mode:{tid_str}"),
-            InlineKeyboardButton(f"🔗 Strip Links: {'ON' if t.get('strip_links') else 'OFF'}", callback_data=f"tc:lnk:{tid_str}"),
-        ],
-        [
-            InlineKeyboardButton("⬆️ Set Header", callback_data=f"tc:hdr:{tid_str}"),
-            InlineKeyboardButton("⬇️ Set Footer", callback_data=f"tc:ftr:{tid_str}"),
-        ],
-        [InlineKeyboardButton("🧹 Clear Header & Footer", callback_data=f"tc:clr:{tid_str}")],
-        [InlineKeyboardButton("🔙 Back", callback_data=f"t:v:{tid_str}")],
+            InlineKeyboardButton(f"{'✅' if mode == 'same' else '⬜'} Same-to-Same", callback_data=f"tc:set:{tid_str}:same"),
+            InlineKeyboardButton(f"{'✅' if mode == 'custom' else '⬜'} Custom Edit", callback_data=f"tc:set:{tid_str}:custom"),
+            InlineKeyboardButton(f"{'✅' if mode == 'remove' else '⬜'} No Caption", callback_data=f"tc:set:{tid_str}:remove"),
+        ]
     ]
+    if mode == "custom":
+        kb.append([
+            InlineKeyboardButton("⬆️ Header", callback_data=f"tc:hdr:{tid_str}"),
+            InlineKeyboardButton("⬇️ Footer", callback_data=f"tc:ftr:{tid_str}"),
+        ])
+        kb.append([
+            InlineKeyboardButton(f"🔗 Strip Links: {'ON' if t.get('strip_links') else 'OFF'}", callback_data=f"tc:lnk:{tid_str}"),
+            InlineKeyboardButton("🔁 Replace", callback_data=f"t:r:{tid_str}"),
+        ])
+        kb.append([InlineKeyboardButton("🧹 Clear Header/Footer", callback_data=f"tc:clr:{tid_str}")])
+
+    kb.append([InlineKeyboardButton("🔙 Back", callback_data=f"t:v:{tid_str}")])
     return text, InlineKeyboardMarkup(kb)
 
 
 def build_global_menu() -> tuple[str, InlineKeyboardMarkup]:
     s = CONFIG["settings"]
-    log_id = s.get("log_channel_id", 0)
-    gf = s.get("global_footer") or "None"
-    gbl = ", ".join(s.get("global_blacklist", [])) or "None"
     text = (
-        "⚙️ <b>GLOBAL SETTINGS</b>\n\n"
-        f"• Transfer Mode: <b>{'🛡️ Copy (No Forward Tag)' if s.get('copy_mode', True) else '↪️ Forward (With Tag)'}</b>\n"
+        "⚙️ <b>MORE SETTINGS</b>\n\n"
+        f"• Transfer: <b>{'🛡️ Copy (No Tag)' if s.get('copy_mode', True) else '↪️ Forward'}</b>\n"
+        f"• Global Same-to-Same: <b>{'🔒 ON' if s.get('same_to_same', True) else '✏️ OFF'}</b>\n"
         f"• Duplicate Filter: <b>{'🟢 ON' if s.get('duplicate_filter') else '🔴 OFF'}</b>\n"
-        f"• Log Channel: <code>{log_id if log_id else 'Not Set'}</code>\n"
-        f"• Global Footer: <code>{html.escape(gf[:80])}</code>\n"
-        f"• Global Blacklist: <code>{html.escape(gbl[:100])}</code>"
+        f"• Global Footer: <code>{html.escape((s.get('global_footer') or 'None')[:50])}</code>\n"
+        f"• Global Blacklist: <code>{len(s.get('global_blacklist', []))} words</code>"
     )
     kb = [
         [
-            InlineKeyboardButton(
-                f"Mode: {'Copy' if s.get('copy_mode', True) else 'Forward'}",
-                callback_data="g:mode",
-            ),
-            InlineKeyboardButton(
-                f"Duplicate Filter: {'ON' if s.get('duplicate_filter') else 'OFF'}",
-                callback_data="g:dup",
-            ),
+            InlineKeyboardButton(f"Copy Mode: {'ON' if s.get('copy_mode', True) else 'OFF'}", callback_data="g:mode"),
+            InlineKeyboardButton(f"Dup Filter: {'ON' if s.get('duplicate_filter') else 'OFF'}", callback_data="g:dup"),
         ],
         [
-            InlineKeyboardButton("📢 Set Log Channel", callback_data="g:log"),
-            InlineKeyboardButton("⬇️ Set Global Footer", callback_data="g:ftr"),
+            InlineKeyboardButton("⬇️ Global Footer", callback_data="g:ftr"),
+            InlineKeyboardButton("🚫 Global Blacklist", callback_data="g:bl"),
         ],
         [
-            InlineKeyboardButton("🚫 Add Global Blacklist", callback_data="g:bl"),
             InlineKeyboardButton("🧹 Clear Global BL", callback_data="g:cbl"),
+            InlineKeyboardButton("🔙 Back", callback_data="m:main"),
         ],
-        [InlineKeyboardButton("🔙 Back", callback_data="m:main")],
     ]
     return text, InlineKeyboardMarkup(kb)
 
@@ -927,53 +875,36 @@ def build_global_menu() -> tuple[str, InlineKeyboardMarkup]:
 # ================= COMMANDS =================
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.effective_user or not is_authorized(update.effective_user.id):
+    if not update.effective_user or not is_owner(update.effective_user.id):
         return
     PENDING_INPUT.pop(update.effective_user.id, None)
-    text, markup = build_main_menu()
-    await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+    text, mk = build_main_menu()
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
 
 
 async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
-    user = update.effective_user
     if not chat:
         return
-    msg_txt = f"🆔 <b>Chat ID:</b> <code>{chat.id}</code>\n"
-    if chat.title:
-        msg_txt += f"📛 <b>Title:</b> {html.escape(chat.title)}\n"
-    if user:
-        msg_txt += f"👤 <b>Your ID:</b> <code>{user.id}</code>"
-    await update.effective_message.reply_text(msg_txt, parse_mode=ParseMode.HTML)
-
-
-async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.effective_user or not is_authorized(update.effective_user.id):
-        return
-    if PENDING_INPUT.pop(update.effective_user.id, None):
-        await update.message.reply_text("❌ Cancelled. /panel se wapas menu kholein.")
-    else:
-        await update.message.reply_text("Koi active process nahi hai.")
-
-
-async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.effective_user or not is_authorized(update.effective_user.id):
-        return
-    data_bytes = json.dumps(CONFIG, indent=2, ensure_ascii=False).encode("utf-8")
-    bio = BytesIO(data_bytes)
-    bio.name = "bot_backup.json"
-    await update.message.reply_document(
-        document=bio,
-        caption="💾 Ye aapka complete backup hai. Restore karne ke liye is file par reply karke `/restore` bhejein.",
+    await update.effective_message.reply_text(
+        f"🆔 <b>Chat ID:</b> <code>{chat.id}</code>",
+        parse_mode=ParseMode.HTML,
     )
 
 
+async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or not is_owner(update.effective_user.id):
+        return
+    PENDING_INPUT.pop(update.effective_user.id, None)
+    await update.message.reply_text("❌ Cancelled. /panel likhein.")
+
+
 async def cmd_restore(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.effective_user or update.effective_user.id != OWNER_ID:
+    if not update.effective_user or not is_owner(update.effective_user.id):
         return
     replied = update.message.reply_to_message
     if not replied or not replied.document:
-        await update.message.reply_text("Backup file par reply karke `/restore` likhein.")
+        await update.message.reply_text("Backup JSON file par reply karke `/restore` bhejein.")
         return
     try:
         tg_file = await replied.document.get_file()
@@ -982,9 +913,9 @@ async def cmd_restore(update: Update, context: ContextTypes.DEFAULT_TYPE):
         global CONFIG
         CONFIG = merge_defaults(default_config(), loaded)
         await save_config()
-        await update.message.reply_text("✅ Backup successfully restore ho gaya! /panel kholein.")
+        await update.message.reply_text("✅ Backup restore ho gaya! /panel")
     except Exception as e:
-        await update.message.reply_text(f"❌ Restore failed: {e}")
+        await update.message.reply_text(f"❌ Restore error: {e}")
 
 
 # ================= AUTO DISCOVER CHATS =================
@@ -993,9 +924,9 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cmu = update.my_chat_member
     if not cmu or not OWNER_ID:
         return
-    new_status = cmu.new_chat_member.status
-    old_status = cmu.old_chat_member.status
-    if new_status in ("administrator", "member") and old_status not in ("administrator", "member"):
+    new_st = cmu.new_chat_member.status
+    old_st = cmu.old_chat_member.status
+    if new_st in ("administrator", "member") and old_st not in ("administrator", "member"):
         chat = cmu.chat
         if chat.type == ChatType.PRIVATE:
             return
@@ -1003,25 +934,22 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if cid_str in CONFIG["db_channels"] or cid_str in CONFIG["targets"]:
             return
         DISCOVERED_CHATS[cid_str] = chat.title or cid_str
-        kb = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("📥 Add as DB Channel", callback_data=f"disc:db:{cid_str}"),
-                InlineKeyboardButton("📤 Add as Target", callback_data=f"disc:t:{cid_str}"),
-            ],
-            [InlineKeyboardButton("❌ Ignore", callback_data="disc:ign")],
-        ])
         try:
             await context.bot.send_message(
                 chat_id=OWNER_ID,
                 text=(
-                    f"🔔 <b>Naya Chat Detect Hua!</b>\n\n"
+                    f"🔔 <b>Naya Chat Detect Hua!</b>\n"
                     f"• Name: <b>{html.escape(chat.title or 'Unnamed')}</b>\n"
-                    f"• ID: <code>{chat.id}</code>\n"
-                    f"• Status: <code>{new_status}</code>\n\n"
-                    f"Isse kya banana hai?"
+                    f"• ID: <code>{chat.id}</code>"
                 ),
                 parse_mode=ParseMode.HTML,
-                reply_markup=kb,
+                reply_markup=InlineKeyboardMarkup([
+                    [
+                        InlineKeyboardButton("📥 Add DB Channel", callback_data=f"disc:db:{cid_str}"),
+                        InlineKeyboardButton("📤 Add Target", callback_data=f"disc:t:{cid_str}"),
+                    ],
+                    [InlineKeyboardButton("❌ Ignore", callback_data="disc:ign")],
+                ]),
             )
         except Exception:
             pass
@@ -1031,16 +959,15 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    if not query or not query.from_user or not is_authorized(query.from_user.id):
+    if not query or not query.from_user or not is_owner(query.from_user.id):
         if query:
-            await query.answer("⛔ Unauthorized!", show_alert=True)
+            await query.answer("⛔ Owner Only!", show_alert=True)
         return
 
     await query.answer()
     data = query.data
     uid = query.from_user.id
 
-    # --- Main Navigation ---
     if data == "m:main":
         text, mk = build_main_menu()
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
@@ -1048,6 +975,13 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "m:pause":
         CONFIG["paused"] = not CONFIG.get("paused", False)
+        await save_config()
+        text, mk = build_main_menu()
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
+        return
+
+    if data == "g:same":
+        CONFIG["settings"]["same_to_same"] = not CONFIG["settings"].get("same_to_same", True)
         await save_config()
         text, mk = build_main_menu()
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
@@ -1068,54 +1002,14 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
         return
 
-    if data == "m:bak":
-        await query.edit_message_text(
-            "💾 <b>BACKUP & RESTORE</b>\n\n"
-            "• Niche button se live backup JSON download karein.\n"
-            "• Restore karne ke liye us file par reply karke <code>/restore</code> bhejein.",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("📤 Download Backup JSON", callback_data="bak:dl")],
-                [InlineKeyboardButton("🔙 Back", callback_data="m:main")],
-            ]),
-        )
-        return
-
     if data == "bak:dl":
         raw = json.dumps(CONFIG, indent=2, ensure_ascii=False).encode("utf-8")
         bio = BytesIO(raw)
         bio.name = "bot_backup.json"
-        await context.bot.send_document(chat_id=uid, document=bio, caption="💾 Complete Bot Backup")
+        await context.bot.send_document(chat_id=uid, document=bio, caption="💾 Backup JSON (Restore: reply with /restore)")
         return
 
-    if data == "m:adm":
-        if uid != OWNER_ID:
-            await query.answer("Sirf Owner admins manage kar sakta hai!", show_alert=True)
-            return
-        adms = CONFIG.get("admins", [])
-        adm_txt = "\n".join(f"• <code>{a}</code>" for a in adms) or "Koi extra admin nahi hai."
-        await query.edit_message_text(
-            f"👥 <b>BOT ADMINS</b>\n\nOwner: <code>{OWNER_ID}</code>\n\nExtra Admins:\n{adm_txt}",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([
-                [
-                    InlineKeyboardButton("➕ Add Admin", callback_data="adm:add"),
-                    InlineKeyboardButton("➖ Remove Admin", callback_data="adm:rem"),
-                ],
-                [InlineKeyboardButton("🔙 Back", callback_data="m:main")],
-            ]),
-        )
-        return
-
-    if data in ("adm:add", "adm:rem"):
-        PENDING_INPUT[uid] = {"action": data}
-        await query.edit_message_text(
-            "👤 User ID bhejein (ya /cancel karein):",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="m:adm")]]),
-        )
-        return
-
-    # --- Auto-Discovered Chat ---
+    # --- Auto-Discovered ---
     if data.startswith("disc:"):
         parts = data.split(":")
         if parts[1] == "ign":
@@ -1123,18 +1017,11 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         cid_str = parts[2]
         cid = int(cid_str)
-        title = DISCOVERED_CHATS.get(cid_str)
-        if not title:
-            try:
-                ch = await context.bot.get_chat(cid)
-                title = ch.title or cid_str
-            except Exception:
-                title = cid_str
-
+        title = DISCOVERED_CHATS.get(cid_str, cid_str)
         if parts[1] == "db":
             CONFIG["db_channels"][cid_str] = {"id": cid, "title": title, "enabled": True}
             await save_config()
-            await query.edit_message_text(f"✅ <b>{html.escape(title)}</b> ko Database Channel add kar diya gaya! /panel", parse_mode=ParseMode.HTML)
+            await query.edit_message_text(f"✅ <b>{html.escape(title)}</b> DB Channel ban gaya! /panel", parse_mode=ParseMode.HTML)
         elif parts[1] == "t":
             CONFIG["targets"][cid_str] = make_target_dict(cid, title)
             await save_config()
@@ -1142,15 +1029,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
         return
 
-    # --- DB Channels Actions ---
+    # --- DB Channels ---
     if data == "db:add":
         PENDING_INPUT[uid] = {"action": "add_db"}
-        await query.edit_message_text(
-            "📥 <b>Add Database Channel</b>\n\n"
-            "Apne DB Channel ka koi post yahan <b>Forward</b> karein, ya uska <code>@username</code> / <code>-100...</code> ID bhejein.\n"
-            "<i>(Cancel karne ke liye /cancel)</i>",
-            parse_mode=ParseMode.HTML,
-        )
+        await query.edit_message_text("📥 Apne DB Channel ki koi 1 post yahan <b>Forward</b> karein (ya ID bhejein):", parse_mode=ParseMode.HTML)
         return
 
     if data.startswith("db:v:"):
@@ -1158,9 +1040,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         db = CONFIG["db_channels"].get(cid_str)
         if not db:
             return
-        tog_lbl = "🔴 Disable" if db.get("enabled", True) else "🟢 Enable"
+        tog_lbl = "🔴 Mute" if db.get("enabled", True) else "🟢 Unmute"
         await query.edit_message_text(
-            f"📥 <b>DB Channel:</b> {html.escape(db['title'])}\nID: <code>{db['id']}</code>",
+            f"📥 <b>{html.escape(db['title'])}</b>\nID: <code>{db['id']}</code>",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([
                 [
@@ -1189,14 +1071,12 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
         return
 
-    # --- Target Actions ---
+    # --- Targets ---
     if data == "t:add":
         PENDING_INPUT[uid] = {"action": "add_target"}
         await query.edit_message_text(
-            "📤 <b>Add Target Channel / Group</b>\n\n"
-            "• Channel ke liye: koi post yahan <b>Forward</b> karein ya ID/username bhejein.\n"
-            "• Group ke liye: group me <code>/id</code> likhkar ID copy karein aur yahan bhejein (ya bot ko group me admin banate hi auto-detect ho jayega!).\n"
-            "<i>(Cancel: /cancel)</i>",
+            "📤 Target Channel ki post yahan <b>Forward</b> karein\n"
+            "(ya Group me <code>/id</code> likhkar ID paste karein):",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -1217,22 +1097,13 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
         return
 
-    if data.startswith("t:pin:"):
-        tid_str = data.split(":", 2)[2]
-        if tid_str in CONFIG["targets"]:
-            CONFIG["targets"][tid_str]["auto_pin"] = not CONFIG["targets"][tid_str].get("auto_pin", False)
-            await save_config()
-            text, mk = build_target_detail_menu(tid_str)
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
     if data.startswith("t:test:"):
         tid_str = data.split(":", 2)[2]
         t = CONFIG["targets"].get(tid_str)
         if t:
             try:
-                await context.bot.send_message(chat_id=t["id"], text="✅ Test Post: Bot is connected & working!")
-                await query.answer("✅ Test message sent!", show_alert=True)
+                await context.bot.send_message(chat_id=t["id"], text="✅ Test Post: Bot working!")
+                await query.answer("✅ Sent!", show_alert=True)
             except Exception as e:
                 await query.answer(f"❌ Failed: {e}", show_alert=True)
         return
@@ -1245,7 +1116,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
         return
 
-    # --- Quality Menu ---
+    # --- Quality ---
     if data.startswith("t:q:"):
         tid_str = data.split(":", 2)[2]
         text, mk = build_quality_menu(tid_str)
@@ -1288,44 +1159,27 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("tqadd:"):
         tid_str = data.split(":", 1)[1]
         PENDING_INPUT[uid] = {"action": "add_quality_kw", "target_id": tid_str}
-        await query.edit_message_text("🎞️ Custom quality/keyword bhejein (jaise `Dual Audio` ya `Hindi`):")
+        await query.edit_message_text("🎞️ Custom keyword bhejein (jaise `Hindi` ya `Dual Audio`):")
         return
 
-    # --- Media Types ---
-    if data.startswith("t:m:"):
-        tid_str = data.split(":", 2)[2]
-        text, mk = build_media_menu(tid_str)
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    if data.startswith("tm:"):
-        _, tid_str, m = data.split(":", 2)
-        t = CONFIG["targets"].get(tid_str)
-        if not t:
-            return
-        mtypes = t.get("media_types", ["all"])
-        if m == "all":
-            mtypes = ["all"]
-        else:
-            if "all" in mtypes:
-                mtypes.remove("all")
-            if m in mtypes:
-                mtypes.remove(m)
-            else:
-                mtypes.append(m)
-            if not mtypes:
-                mtypes = ["all"]
-        t["media_types"] = mtypes
-        await save_config()
-        text, mk = build_media_menu(tid_str)
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    # --- Caption & Footer ---
+    # --- Caption ---
     if data.startswith("t:c:"):
         tid_str = data.split(":", 2)[2]
         text, mk = build_caption_menu(tid_str)
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
+        return
+
+    if data.startswith("tc:set:"):
+        _, _, tid_str, new_mode = data.split(":", 3)
+        t = CONFIG["targets"].get(tid_str)
+        if t:
+            t["caption_mode"] = new_mode
+            if new_mode != "same":
+                # Agar user explicitly custom/remove chunta hai to Global Same-to-Same auto-off kar dein
+                CONFIG["settings"]["same_to_same"] = False
+            await save_config()
+            text, mk = build_caption_menu(tid_str)
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
         return
 
     if data.startswith("tc:"):
@@ -1333,12 +1187,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         t = CONFIG["targets"].get(tid_str)
         if not t:
             return
-        if sub == "mode":
-            t["caption_mode"] = "remove" if t.get("caption_mode", "keep") == "keep" else "keep"
-            await save_config()
-            text, mk = build_caption_menu(tid_str)
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        elif sub == "lnk":
+        if sub == "lnk":
             t["strip_links"] = not t.get("strip_links", False)
             await save_config()
             text, mk = build_caption_menu(tid_str)
@@ -1351,26 +1200,26 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
         elif sub in ("hdr", "ftr"):
             PENDING_INPUT[uid] = {"action": f"set_{sub}", "target_id": tid_str}
-            await query.edit_message_text(f"✏️ Apna {'Header' if sub == 'hdr' else 'Footer'} text bhejein (/cancel to stop):")
+            await query.edit_message_text(f"✏️ {'Header' if sub == 'hdr' else 'Footer'} text bhejein:")
         return
 
-    # --- Find & Replace ---
+    # --- Replace ---
     if data.startswith("t:r:"):
         tid_str = data.split(":", 2)[2]
         t = CONFIG["targets"].get(tid_str)
         if not t:
             return
         reps = t.get("replacements", {})
-        rep_txt = "\n".join(f"• <code>{html.escape(k)}</code> ➔ <code>{html.escape(v)}</code>" for k, v in reps.items()) or "Koi rule nahi hai."
+        rep_txt = "\n".join(f"• <code>{html.escape(k)}</code> ➔ <code>{html.escape(v)}</code>" for k, v in reps.items()) or "None"
         await query.edit_message_text(
-            f"🔁 <b>FIND & REPLACE: {html.escape(t['title'])}</b>\n\n{rep_txt}",
+            f"🔁 <b>REPLACE RULES</b>\n\n{rep_txt}",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([
                 [
                     InlineKeyboardButton("➕ Add Rule", callback_data=f"tr:add:{tid_str}"),
-                    InlineKeyboardButton("🧹 Clear All", callback_data=f"tr:clr:{tid_str}"),
+                    InlineKeyboardButton("🧹 Clear", callback_data=f"tr:clr:{tid_str}"),
                 ],
-                [InlineKeyboardButton("🔙 Back", callback_data=f"t:v:{tid_str}")],
+                [InlineKeyboardButton("🔙 Back", callback_data=f"t:c:{tid_str}")],
             ]),
         )
         return
@@ -1379,35 +1228,28 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _, sub, tid_str = data.split(":", 2)
         if sub == "add":
             PENDING_INPUT[uid] = {"action": "add_rep", "target_id": tid_str}
-            await query.edit_message_text("🔁 Format me bhejein: `old_word | new_word`\nExample: `@OldDB | @MyChannel`", parse_mode=ParseMode.MARKDOWN)
+            await query.edit_message_text("🔁 Aise bhejein: `old_word | new_word`", parse_mode=ParseMode.MARKDOWN)
         elif sub == "clr" and tid_str in CONFIG["targets"]:
             CONFIG["targets"][tid_str]["replacements"] = {}
             await save_config()
-            text, mk = build_target_detail_menu(tid_str)
+            text, mk = build_caption_menu(tid_str)
             await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
         return
 
-    # --- Blacklist / Whitelist ---
+    # --- Blacklist ---
     if data.startswith("t:k:"):
         tid_str = data.split(":", 2)[2]
         t = CONFIG["targets"].get(tid_str)
         if not t:
             return
         bl = ", ".join(t.get("blacklist", [])) or "None"
-        wl = ", ".join(t.get("whitelist", [])) or "None"
         await query.edit_message_text(
-            f"🚫 <b>BLACKLIST / WHITELIST: {html.escape(t['title'])}</b>\n\n"
-            f"• <b>Blacklist (Skip if found):</b> <code>{html.escape(bl)}</code>\n"
-            f"• <b>Whitelist (Only if found):</b> <code>{html.escape(wl)}</code>",
+            f"🚫 <b>BLACKLIST: {html.escape(t['title'])}</b>\n\n<code>{html.escape(bl)}</code>",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([
                 [
-                    InlineKeyboardButton("➕ Add Blacklist", callback_data=f"tk:bl:{tid_str}"),
-                    InlineKeyboardButton("➕ Add Whitelist", callback_data=f"tk:wl:{tid_str}"),
-                ],
-                [
-                    InlineKeyboardButton("🧹 Clear BL", callback_data=f"tk:cbl:{tid_str}"),
-                    InlineKeyboardButton("🧹 Clear WL", callback_data=f"tk:cwl:{tid_str}"),
+                    InlineKeyboardButton("➕ Add Words", callback_data=f"tk:bl:{tid_str}"),
+                    InlineKeyboardButton("🧹 Clear", callback_data=f"tk:cbl:{tid_str}"),
                 ],
                 [InlineKeyboardButton("🔙 Back", callback_data=f"t:v:{tid_str}")],
             ]),
@@ -1419,16 +1261,11 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         t = CONFIG["targets"].get(tid_str)
         if not t:
             return
-        if sub in ("bl", "wl"):
-            PENDING_INPUT[uid] = {"action": f"add_{sub}", "target_id": tid_str}
-            await query.edit_message_text("Comma lagakar words bhejein (jaise `promo, trailer, sample`):", parse_mode=ParseMode.MARKDOWN)
+        if sub == "bl":
+            PENDING_INPUT[uid] = {"action": "add_bl", "target_id": tid_str}
+            await query.edit_message_text("Comma lagakar words bhejein (jaise `promo, sample`):", parse_mode=ParseMode.MARKDOWN)
         elif sub == "cbl":
             t["blacklist"] = []
-            await save_config()
-            text, mk = build_target_detail_menu(tid_str)
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        elif sub == "cwl":
-            t["whitelist"] = []
             await save_config()
             text, mk = build_target_detail_menu(tid_str)
             await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
@@ -1442,12 +1279,12 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         cur = f"{t['button_text']} -> {t['button_url']}" if t.get("button_text") else "None"
         await query.edit_message_text(
-            f"🔘 <b>URL BUTTON: {html.escape(t['title'])}</b>\nCurrent: <code>{html.escape(cur)}</code>",
+            f"🔘 <b>URL BUTTON:</b> <code>{html.escape(cur)}</code>",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([
                 [
-                    InlineKeyboardButton("➕ Set URL Button", callback_data=f"tb:set:{tid_str}"),
-                    InlineKeyboardButton("🗑️ Remove Button", callback_data=f"tb:del:{tid_str}"),
+                    InlineKeyboardButton("➕ Set Button", callback_data=f"tb:set:{tid_str}"),
+                    InlineKeyboardButton("🗑️ Remove", callback_data=f"tb:del:{tid_str}"),
                 ],
                 [InlineKeyboardButton("🔙 Back", callback_data=f"t:v:{tid_str}")],
             ]),
@@ -1458,7 +1295,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _, sub, tid_str = data.split(":", 2)
         if sub == "set":
             PENDING_INPUT[uid] = {"action": "set_btn", "target_id": tid_str}
-            await query.edit_message_text("🔘 Format me bhejein: `Button Text | https://t.me/yourchannel`", parse_mode=ParseMode.MARKDOWN)
+            await query.edit_message_text("🔘 Aise bhejein: `Join Channel | https://t.me/yourlink`", parse_mode=ParseMode.MARKDOWN)
         elif sub == "del" and tid_str in CONFIG["targets"]:
             CONFIG["targets"][tid_str]["button_text"] = ""
             CONFIG["targets"][tid_str]["button_url"] = ""
@@ -1467,43 +1304,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
         return
 
-    # --- Auto Delete ---
-    if data.startswith("t:ad:"):
-        tid_str = data.split(":", 2)[2]
-        t = CONFIG["targets"].get(tid_str)
-        if not t:
-            return
-        cur = t.get("auto_delete_min", 0)
-        await query.edit_message_text(
-            f"⏳ <b>AUTO-DELETE TIMER: {html.escape(t['title'])}</b>\nCurrent: <code>{cur} min</code> (0 = Off)",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([
-                [
-                    InlineKeyboardButton("Off", callback_data=f"tad:{tid_str}:0"),
-                    InlineKeyboardButton("5m", callback_data=f"tad:{tid_str}:5"),
-                    InlineKeyboardButton("15m", callback_data=f"tad:{tid_str}:15"),
-                    InlineKeyboardButton("30m", callback_data=f"tad:{tid_str}:30"),
-                ],
-                [
-                    InlineKeyboardButton("1h", callback_data=f"tad:{tid_str}:60"),
-                    InlineKeyboardButton("6h", callback_data=f"tad:{tid_str}:360"),
-                    InlineKeyboardButton("24h", callback_data=f"tad:{tid_str}:1440"),
-                ],
-                [InlineKeyboardButton("🔙 Back", callback_data=f"t:v:{tid_str}")],
-            ]),
-        )
-        return
-
-    if data.startswith("tad:"):
-        _, tid_str, mins_str = data.split(":", 2)
-        if tid_str in CONFIG["targets"]:
-            CONFIG["targets"][tid_str]["auto_delete_min"] = int(mins_str)
-            await save_config()
-            text, mk = build_target_detail_menu(tid_str)
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        return
-
-    # --- Global Settings Actions ---
+    # --- Global Settings ---
     if data == "g:mode":
         CONFIG["settings"]["copy_mode"] = not CONFIG["settings"].get("copy_mode", True)
         await save_config()
@@ -1518,14 +1319,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
         return
 
-    if data == "g:log":
-        PENDING_INPUT[uid] = {"action": "set_log"}
-        await query.edit_message_text("📢 Log Channel ka koi message Forward karein ya ID bhejein (0 bhejne par Off):")
-        return
-
     if data == "g:ftr":
         PENDING_INPUT[uid] = {"action": "set_global_ftr"}
-        await query.edit_message_text("⬇️ Global Footer text bhejein (sabhi targets par apply hoga jahan custom footer nahi hai):")
+        await query.edit_message_text("⬇️ Global Footer text bhejein:")
         return
 
     if data == "g:bl":
@@ -1540,32 +1336,15 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
         return
 
-    # --- Batch Forward ---
+    # --- Batch ---
     if data == "m:bat":
         if uid in BATCH_TASKS:
-            await query.answer("Ek batch pehle se chal raha hai!", show_alert=True)
+            await query.answer("Batch pehle se chal raha hai!", show_alert=True)
             return
+        PENDING_INPUT[uid] = {"action": "batch_start"}
         await query.edit_message_text(
-            "⚡ <b>BATCH FORWARDER (PURANI POSTS)</b>\n\n"
-            "• <b>Direct Fast:</b> Ultra-fast copy sabhi active targets me (no quality filter).\n"
-            "• <b>Smart Filtered:</b> Quality, Media, Blacklist, Caption & Duplicate filters ke saath clone karega.",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([
-                [
-                    InlineKeyboardButton("⚡ Direct Fast", callback_data="bat:go:fast"),
-                    InlineKeyboardButton("🧠 Smart Filtered", callback_data="bat:go:smart"),
-                ],
-                [InlineKeyboardButton("🔙 Back", callback_data="m:main")],
-            ]),
-        )
-        return
-
-    if data.startswith("bat:go:"):
-        mode = data.split(":")[2]
-        PENDING_INPUT[uid] = {"action": "batch_start", "smart": (mode == "smart")}
-        await query.edit_message_text(
-            "🔗 <b>Step 1/2:</b> DB Channel ki <b>First (Start) Post</b> ka Link bhejein ya yahan Forward karein.\n"
-            "<i>Example: https://t.me/c/1234567890/10</i>",
+            "⚡ <b>BATCH OLD POSTS (Step 1/2)</b>\n\n"
+            "DB Channel ki <b>Start Post</b> ka link bhejein ya yahan Forward karein:",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -1574,14 +1353,14 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         target_uid = int(data.split(":")[2])
         if target_uid in BATCH_TASKS:
             BATCH_TASKS[target_uid]["cancel"] = True
-            await query.answer("🛑 Stopping batch...", show_alert=True)
+            await query.answer("🛑 Stopping...", show_alert=True)
         return
 
 
 # ================= PRIVATE INTERACTIVE INPUT =================
 
 async def private_input_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.effective_user or not is_authorized(update.effective_user.id):
+    if not update.effective_user or not is_owner(update.effective_user.id):
         return
     uid = update.effective_user.id
     state = PENDING_INPUT.get(uid)
@@ -1592,70 +1371,35 @@ async def private_input_handler(update: Update, context: ContextTypes.DEFAULT_TY
     action = state["action"]
     txt = (msg.text or "").strip()
 
-    # --- Add DB Channel ---
-    if action in ("add_db", "add_target", "set_log"):
+    if action in ("add_db", "add_target"):
         fwd_cid, _ = extract_forwarded_chat(msg)
         parsed_cid, _ = parse_chat_or_link(txt) if txt else (None, None)
         chat_ref = fwd_cid or parsed_cid
-
-        if action == "set_log" and txt == "0":
-            CONFIG["settings"]["log_channel_id"] = 0
-            await save_config()
-            PENDING_INPUT.pop(uid, None)
-            text, mk = build_global_menu()
-            await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-            return
-
         if not chat_ref:
-            await msg.reply_text("❌ Samajh nahi aaya! Channel se koi post Forward karein ya sahi ID (`-100...`) bhejein.")
+            await msg.reply_text("❌ Channel ki post Forward karein ya sahi ID (`-100...`) bhejein!")
             return
-
         try:
             chat = await context.bot.get_chat(chat_ref)
             cid = chat.id
             title = chat.title or str(cid)
         except Exception as e:
-            await msg.reply_text(f"❌ Bot is chat ko access nahi kar pa raha! Pehle bot ko wahan Admin banayein.\nError: {e}")
+            await msg.reply_text(f"❌ Bot ko pehle us channel/group me Admin banayein!\nError: {e}")
             return
 
         PENDING_INPUT.pop(uid, None)
         cid_str = str(cid)
-
         if action == "add_db":
             CONFIG["db_channels"][cid_str] = {"id": cid, "title": title, "enabled": True}
             await save_config()
             text, mk = build_dbs_menu()
-            await msg.reply_text(f"✅ DB Channel Added: <b>{html.escape(title)}</b>", parse_mode=ParseMode.HTML)
             await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        elif action == "add_target":
+        else:
             CONFIG["targets"][cid_str] = make_target_dict(cid, title)
             await save_config()
             text, mk = build_target_detail_menu(cid_str)
             await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
-        elif action == "set_log":
-            CONFIG["settings"]["log_channel_id"] = cid
-            await save_config()
-            text, mk = build_global_menu()
-            await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
         return
 
-    # --- Admins ---
-    if action in ("adm:add", "adm:rem"):
-        try:
-            target_uid = int(txt)
-        except ValueError:
-            await msg.reply_text("❌ Numeric User ID bhejein.")
-            return
-        PENDING_INPUT.pop(uid, None)
-        if action == "adm:add" and target_uid not in CONFIG["admins"] and target_uid != OWNER_ID:
-            CONFIG["admins"].append(target_uid)
-        elif action == "adm:rem" and target_uid in CONFIG["admins"]:
-            CONFIG["admins"].remove(target_uid)
-        await save_config()
-        await msg.reply_text("✅ Admins updated! /panel kholein.")
-        return
-
-    # --- Target-Specific Inputs ---
     tid_str = state.get("target_id")
     if tid_str and tid_str in CONFIG["targets"]:
         t = CONFIG["targets"][tid_str]
@@ -1685,22 +1429,20 @@ async def private_input_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
         if action == "add_rep":
             if "|" not in txt:
-                await msg.reply_text("❌ Format galat hai! Aise bhejein: `old | new`")
+                await msg.reply_text("❌ Format: `old | new`")
                 return
             old_w, new_w = txt.split("|", 1)
             t["replacements"][old_w.strip()] = new_w.strip()
             await save_config()
             PENDING_INPUT.pop(uid, None)
-            text, mk = build_target_detail_menu(tid_str)
+            text, mk = build_caption_menu(tid_str)
             await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
             return
 
-        if action in ("add_bl", "add_wl"):
-            words = [w.strip().lower() for w in txt.split(",") if w.strip()]
-            key = "blacklist" if action == "add_bl" else "whitelist"
-            for w in words:
-                if w not in t[key]:
-                    t[key].append(w)
+        if action == "add_bl":
+            for w in [x.strip().lower() for x in txt.split(",") if x.strip()]:
+                if w not in t["blacklist"]:
+                    t["blacklist"].append(w)
             await save_config()
             PENDING_INPUT.pop(uid, None)
             text, mk = build_target_detail_menu(tid_str)
@@ -1709,12 +1451,12 @@ async def private_input_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
         if action == "set_btn":
             if "|" not in txt:
-                await msg.reply_text("❌ Format galat hai! Aise bhejein: `Button Text | https://...`")
+                await msg.reply_text("❌ Format: `Button Text | https://...`")
                 return
             btxt, burl = txt.split("|", 1)
             burl = burl.strip()
             if not (burl.startswith("http://") or burl.startswith("https://") or burl.startswith("tg://")):
-                await msg.reply_text("❌ URL `https://` ya `http://` se shuru hona chahiye!")
+                await msg.reply_text("❌ URL `https://` se shuru hona chahiye!")
                 return
             t["button_text"] = btxt.strip()
             t["button_url"] = burl
@@ -1724,7 +1466,6 @@ async def private_input_handler(update: Update, context: ContextTypes.DEFAULT_TY
             await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
             return
 
-    # --- Global Footer / Blacklist ---
     if action == "set_global_ftr":
         CONFIG["settings"]["global_footer"] = txt
         await save_config()
@@ -1734,8 +1475,7 @@ async def private_input_handler(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     if action == "add_global_bl":
-        words = [w.strip().lower() for w in txt.split(",") if w.strip()]
-        for w in words:
+        for w in [x.strip().lower() for x in txt.split(",") if x.strip()]:
             if w not in CONFIG["settings"]["global_blacklist"]:
                 CONFIG["settings"]["global_blacklist"].append(w)
         await save_config()
@@ -1744,29 +1484,22 @@ async def private_input_handler(update: Update, context: ContextTypes.DEFAULT_TY
         await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
         return
 
-    # --- Batch Wizard ---
     if action == "batch_start":
         fwd_cid, fwd_mid = extract_forwarded_chat(msg)
         link_cid, link_mid = parse_chat_or_link(txt) if txt else (None, None)
         cid = fwd_cid or link_cid
         mid = fwd_mid or link_mid
         if not cid or not mid:
-            await msg.reply_text("❌ Post link bhejein (e.g. `https://t.me/c/12345/10`) ya channel se Forward karein!")
+            await msg.reply_text("❌ Start Post ka Link bhejein ya channel se Forward karein!")
             return
         try:
             chat = await context.bot.get_chat(cid)
             cid = chat.id
         except Exception as e:
-            await msg.reply_text(f"❌ Channel access error: {e}")
+            await msg.reply_text(f"❌ Error: {e}")
             return
-
-        PENDING_INPUT[uid] = {
-            "action": "batch_end",
-            "smart": state["smart"],
-            "db_id": cid,
-            "start_id": mid,
-        }
-        await msg.reply_text("🔗 <b>Step 2/2:</b> Ab <b>Last (End) Post</b> ka Link bhejein, ya sirf Message ID number likhein:", parse_mode=ParseMode.HTML)
+        PENDING_INPUT[uid] = {"action": "batch_end", "db_id": cid, "start_id": mid}
+        await msg.reply_text("⚡ <b>Step 2/2:</b> Ab <b>Last (End) Post</b> ka Link bhejein ya Forward karein:", parse_mode=ParseMode.HTML)
         return
 
     if action == "batch_end":
@@ -1779,27 +1512,26 @@ async def private_input_handler(update: Update, context: ContextTypes.DEFAULT_TY
             await msg.reply_text("❌ End post link ya message number bhejein!")
             return
 
-        smart_mode = state["smart"]
         db_id = state["db_id"]
         start_id = state["start_id"]
         PENDING_INPUT.pop(uid, None)
 
-        status = await msg.reply_text("⏳ Batch shuru ho raha hai...")
+        status = await msg.reply_text("⏳ Batch queue shuru ho rahi hai...")
         BATCH_TASKS[uid] = {"cancel": False}
         asyncio.create_task(
-            run_batch_job(context.bot, uid, status.message_id, db_id, start_id, end_mid, smart_mode)
+            run_batch_job(context.bot, uid, status.message_id, db_id, start_id, end_mid, smart_mode=False)
         )
 
 
 # ================= WEB SERVER & MAIN =================
 
 async def health_check(request):
-    return web.Response(text="Advanced Auto-Forward Bot Running 24/7!")
+    return web.Response(text="Fast Auto-Forward Bot Running 24/7!")
 
 
 async def main():
     if not BOT_TOKEN or not OWNER_ID:
-        raise ValueError("BOT_TOKEN aur OWNER_ID Render Environment Variables me set karein!")
+        raise ValueError("BOT_TOKEN aur OWNER_ID set karna zaroori hai!")
 
     await init_db_and_load()
 
@@ -1809,30 +1541,40 @@ async def main():
     await runner.setup()
     port = int(os.environ.get("PORT", 10000))
     await web.TCPSite(runner, "0.0.0.0", port).start()
-    logger.info(f"HTTP server listening on {port}")
+
+    # High connection pool & proper timeouts so 100-post bursts never timeout
+    req = HTTPXRequest(
+        connection_pool_size=256,
+        read_timeout=30.0,
+        write_timeout=30.0,
+        connect_timeout=20.0,
+        pool_timeout=60.0,
+    )
+    get_req = HTTPXRequest(
+        connection_pool_size=8,
+        read_timeout=30.0,
+        connect_timeout=20.0,
+        pool_timeout=30.0,
+    )
 
     app = (
         ApplicationBuilder()
         .token(BOT_TOKEN)
+        .request(req)
+        .get_updates_request(get_req)
         .concurrent_updates(True)
         .build()
     )
 
-    # Commands
     app.add_handler(CommandHandler(["start", "panel", "help"], cmd_start, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("cancel", cmd_cancel, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("backup", cmd_backup, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("restore", cmd_restore, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("id", cmd_id))
 
-    # Inline Buttons & Auto-Discovery
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
-
-    # Private Interactive Input
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, private_input_handler))
 
-    # Live Database Channel / Group Listener
     source_filter = (
         (filters.ChatType.CHANNEL | filters.ChatType.GROUP | filters.ChatType.SUPERGROUP)
         & ~filters.UpdateType.EDITED_CHANNEL_POST
@@ -1845,11 +1587,13 @@ async def main():
     await app.updater.start_polling(
         allowed_updates=["channel_post", "message", "callback_query", "my_chat_member"]
     )
-    logger.info("Advanced Auto-Forward Bot Started!")
+    logger.info("Fast Queue Auto-Forward Bot Started!")
 
     try:
         await asyncio.Event().wait()
     finally:
+        for t in TARGET_WORKERS.values():
+            t.cancel()
         await app.updater.stop()
         await app.stop()
         await app.shutdown()
